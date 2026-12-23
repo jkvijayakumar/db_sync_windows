@@ -112,10 +112,9 @@ class BuildTab(ttk.Frame):
         upd.pack(fill="x", pady=6)
         ttk.Label(
             upd,
-            text="Checks the online release for a newer background service build and, if there is "
-                 "one, stops the service, replaces its program files and starts it again. Your jobs, "
-                 "connections and license are not touched. (This updates the service only - for a "
-                 "newer Manager window, re-run the installer.)",
+            text="Checks the online release for a newer version. Install Update replaces the "
+                 "background service (stopped and started again) and this Manager program, then offers "
+                 "to restart the Manager. Your jobs, connections, settings and license are not touched.",
             wraplength=700, justify="left",
         ).pack(anchor="w")
         ub = ttk.Frame(upd)
@@ -338,15 +337,15 @@ class BuildTab(ttk.Frame):
                 info = updater.check()
                 installed = "v" + info["local_version"] if info["local_version"] else "unknown (older build)"
                 latest = "v" + info["remote_version"] if info["remote_version"] else "unversioned build"
-                msg = "Installed service: %s   Latest release: %s   This Manager: v%s\n" % (
-                    installed, latest, info["manager_version"])
-                if info["update_available"]:
-                    msg += "Service update available. Click 'Install Update' to apply it."
+                manager = "v" + info["manager_version"] if info["manager_version"] else "unknown (older build)"
+                msg = "Latest release: %s   Installed service: %s   Installed Manager: %s\n" % (
+                    latest, installed, manager)
+                parts = [name for name, flag in (("service", info["service_update_available"]),
+                                                 ("Manager", info["manager_update_available"])) if flag]
+                if parts:
+                    msg += "Update available for the %s. Click 'Install Update' to apply it." % " and ".join(parts)
                 else:
-                    msg += "Service is up to date."
-                if info["manager_update_available"]:
-                    msg += ("\nA newer Manager (%s) is available - re-run the installer to get it."
-                            % latest)
+                    msg += "Everything is up to date."
             except Exception as e:  # noqa: BLE001
                 msg = "Could not check for update: %s" % e
             self.after(0, lambda: self._log(msg))
@@ -358,7 +357,8 @@ class BuildTab(ttk.Frame):
             return
         if not messagebox.askyesno(
             "Install Update",
-            "The service will be stopped for a short while, updated, and started again. Continue?",
+            "If there is a newer version, the service will be stopped for a short while, updated "
+            "and started again, and this Manager program will be replaced. Continue?",
         ):
             return
         self._log("Installing update...")
@@ -367,14 +367,33 @@ class BuildTab(ttk.Frame):
             self.after(0, lambda: self._log(line))
 
         def work():
+            replaced = False
             try:
-                msg = "DONE: " + updater.apply_update(on_progress=on_progress)
+                text, replaced = updater.apply_update(on_progress=on_progress)
+                msg = "DONE: " + text
             except Exception as e:  # noqa: BLE001
                 msg = "FAILED: %s" % e
             self.after(0, lambda: self._log(msg))
             self.after(0, self._refresh_service_status)
+            if replaced:
+                self.after(0, self._offer_manager_restart)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _offer_manager_restart(self):
+        import os
+        target = os.path.normcase(os.path.abspath(updater.manager_path(
+            os.path.dirname(updater.installed_service_dir() or ""))))
+        running_it = getattr(sys, "frozen", False) and os.path.normcase(sys.executable) == target
+        if not running_it:
+            messagebox.showinfo("Install Update", "The installed Manager was updated. Open it again to use "
+                                                  "the new version.", parent=self)
+            return
+        if messagebox.askyesno("Install Update", "The Manager was updated. Restart it now?", parent=self):
+            # Fresh start, not sharing this process's unpacked files.
+            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+            subprocess.Popen([sys.executable], cwd=os.path.dirname(sys.executable), env=env)
+            self.winfo_toplevel().destroy()
 
     # ---------------------------------------------------- export/import --
     def _ask_passphrase(self, title, confirm):

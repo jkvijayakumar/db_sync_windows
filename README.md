@@ -146,8 +146,7 @@ A downloaded `install.ps1` **file** is blocked by the default execution policy. 
 In the Manager, **Build & Install → Check for Update / Install Update** works like this:
 - It compares the published `VERSION` with `DbSyncService\VERSION` and offers the update only when the published version is higher. (For an old release with no `VERSION` file it falls back to comparing `DbSyncService.sha256` with `DbSyncService\.release_sha256`.)
 - It swaps in the new service build: download, verify SHA256, stop, rename with retries, apply the Auto Start setting, start.
-- It also tells you when a newer Manager version exists.
-- The Manager .exe can't replace itself while running. Re-run the installer for a new Manager.
+- It also replaces `DbSyncManager.exe` when the installed Manager's file version is lower. A running EXE can be renamed but not overwritten, so the old one becomes `DbSyncManager.exe.old` (deleted on the next start) and the user is offered a restart. Managers from before v2.0.1 don't have this: update them once with the installer.
 
 ## Resync, Failed Log, config export/import
 

@@ -12,8 +12,12 @@ SHA256, and swapped in: stop service -> rename old folder aside (with
 retries; a just-stopped service can hold file handles for a moment) -> move
 new folder in -> apply the "Auto Start on Windows" setting -> start service.
 
-Only the service is updated here. DbSyncManager.exe can't safely overwrite
-itself while running - for a new Manager build, re-run the installer.
+The Manager (DbSyncManager.exe next to the service folder) is updated too
+when the release is newer than the installed Manager's file version. A
+running EXE can't be overwritten on Windows, but it CAN be renamed: the old
+file becomes DbSyncManager.exe.old, the verified new file is put in its
+place, and the user is offered a restart. The .old file is deleted the next
+time the Manager starts (cleanup_old_manager()).
 """
 import hashlib
 import os
@@ -25,7 +29,7 @@ import urllib.request
 import zipfile
 
 from app import version as semver
-from app.constants import APP_VERSION, RELEASE_RAW_BASE, SERVICE_NAME
+from app.constants import RELEASE_RAW_BASE, SERVICE_NAME
 from app.core.logger import get_logger
 
 log = get_logger("updater")
@@ -35,6 +39,9 @@ SERVICE_SHA = "DbSyncService.sha256"
 SERVICE_FOLDER = "DbSyncService"
 HASH_MARKER = ".release_sha256"
 VERSION_FILE = "VERSION"
+MANAGER_EXE = "DbSyncManager.exe"
+MANAGER_SHA = "DbSyncManager.sha256"
+OLD_SUFFIX = ".old"
 
 _SWAP_RETRIES = 20
 _SWAP_DELAY = 1.0
@@ -128,6 +135,36 @@ def remote_version():
     return text
 
 
+def manager_path(install_dir):
+    return os.path.join(install_dir, MANAGER_EXE)
+
+
+def exe_version(path):
+    """MAJOR.MINOR.PATCH from an EXE's Windows version resource, or None
+    (missing file, or a build from before version numbers)."""
+    try:
+        import win32api
+        info = win32api.GetFileVersionInfo(path, "\\")
+        ms, ls = info["FileVersionMS"], info["FileVersionLS"]
+        return "%d.%d.%d" % (ms >> 16, ms & 0xFFFF, ls >> 16)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def cleanup_old_manager():
+    """Called at Manager start-up: removes the DbSyncManager.exe.old left by
+    a self-update (it was still running then, so it couldn't be deleted)."""
+    import sys
+    if not getattr(sys, "frozen", False):
+        return
+    old = sys.executable + OLD_SUFFIX
+    if os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            pass  # an old instance is still open - try again next start
+
+
 def local_version(service_dir):
     try:
         with open(os.path.join(service_dir, VERSION_FILE), "r", encoding="ascii") as f:
@@ -140,7 +177,8 @@ def local_version(service_dir):
 
 def check():
     """Returns dict(service_dir, local, remote, local_version, remote_version,
-    manager_version, update_available, manager_update_available)."""
+    manager_path, manager_version, service_update_available,
+    manager_update_available, update_available)."""
     service_dir = installed_service_dir()
     if not service_dir:
         raise UpdateError("The DB Sync Service is not installed on this machine - "
@@ -153,18 +191,25 @@ def check():
         raise UpdateError("Unexpected content in %s on the update server." % VERSION_FILE)
     lver = local_version(service_dir)
     if rver:
-        available = semver.is_newer(rver, lver)
+        service_avail = semver.is_newer(rver, lver)
     else:
-        available = local != remote
+        service_avail = local != remote
+    mgr = manager_path(os.path.dirname(service_dir))
+    mver = exe_version(mgr) if os.path.exists(mgr) else None
+    # Only versioned releases update the Manager (an unversioned one can't
+    # be compared). A missing Manager file is restored too.
+    manager_avail = bool(rver) and (not os.path.exists(mgr) or semver.is_newer(rver, mver))
     return {
         "service_dir": service_dir,
         "local": local,
         "remote": remote,
         "local_version": lver,
         "remote_version": rver,
-        "manager_version": APP_VERSION,
-        "update_available": available,
-        "manager_update_available": bool(rver) and semver.is_newer(rver, APP_VERSION),
+        "manager_path": mgr,
+        "manager_version": mver,
+        "service_update_available": service_avail,
+        "manager_update_available": manager_avail,
+        "update_available": service_avail or manager_avail,
     }
 
 
@@ -200,10 +245,9 @@ def _start_service():
 
 
 def apply_update(on_progress=None):
-    """Downloads and installs the latest service build. Requires
-    Administrator. Returns a human-readable result message."""
-    from app.core import service_ctl
-
+    """Downloads and installs the latest release: the service (if newer)
+    and the Manager EXE (if newer). Requires Administrator. Returns
+    (message, manager_replaced)."""
     def say(msg):
         log.info("Update: %s", msg)
         if on_progress:
@@ -211,64 +255,116 @@ def apply_update(on_progress=None):
 
     info = check()
     if not info["update_available"]:
-        return "Already up to date."
-    service_dir = info["service_dir"]
-    install_dir = os.path.dirname(service_dir)
+        return "Already up to date.", False
 
     tmp = tempfile.mkdtemp(prefix="dbsync_update_")
     try:
-        zip_path = os.path.join(tmp, SERVICE_ZIP)
-        say("Downloading latest service build...")
-        _download(SERVICE_ZIP, zip_path, on_progress=on_progress)
-        actual = sha256_file(zip_path)
-        if actual != info["remote"]:
-            raise UpdateError("Downloaded file is incomplete or changed during download "
-                              "(hash mismatch) - try again in a minute.")
+        # Download + verify everything first, so a bad download changes nothing.
+        new_mgr = None
+        if info["manager_update_available"]:
+            new_mgr = os.path.join(tmp, MANAGER_EXE)
+            say("Downloading latest Manager...")
+            _download(MANAGER_EXE, new_mgr, on_progress=on_progress)
+            expected = _fetch_text(MANAGER_SHA).strip().split()[0].lower()
+            if sha256_file(new_mgr) != expected:
+                raise UpdateError("Downloaded Manager is incomplete or changed during download "
+                                  "(hash mismatch) - try again in a minute.")
 
-        say("Extracting...")
-        staging = os.path.join(install_dir, SERVICE_FOLDER + ".new")
-        if os.path.exists(staging):
-            shutil.rmtree(staging, ignore_errors=True)
-        extract_root = os.path.join(tmp, "x")
-        with zipfile.ZipFile(zip_path) as z:
-            z.extractall(extract_root)
-        new_dir = os.path.join(extract_root, SERVICE_FOLDER)
-        if not os.path.exists(os.path.join(new_dir, "DbSyncService.exe")):
-            raise UpdateError("Update package is missing DbSyncService.exe.")
-        shutil.copytree(new_dir, staging)
-        with open(os.path.join(staging, HASH_MARKER), "w", encoding="ascii") as f:
-            f.write(info["remote"])
-
-        say("Stopping service...")
-        was_running = _stop_service()
-
-        backup = service_dir + ".old"
-        if os.path.exists(backup):
-            shutil.rmtree(backup, ignore_errors=True)
-        say("Replacing program files...")
-        _retry(lambda: os.rename(service_dir, backup), "move the old service folder aside")
-        try:
-            _retry(lambda: os.rename(staging, service_dir), "move the new service folder in")
-        except UpdateError:
-            os.rename(backup, service_dir)  # roll back
-            raise
-
-        # "Auto Start on Windows" setting (default ON = Automatic). Also
-        # repairs installs left Disabled.
-        ok, msg = service_ctl.apply_saved_start_type()
-        if not ok:
-            log.warning("Update: could not set the service start type: %s", msg)
-
-        say("Starting service...")
-        try:
-            _start_service()
-        except Exception as e:  # noqa: BLE001
-            if was_running:
-                raise UpdateError("Files were updated but the service failed to start: %s" % e)
-        shutil.rmtree(backup, ignore_errors=True)
-        done = "Service updated to v%s and restarted." % info["remote_version"] if info["remote_version"] \
-            else "Service updated and restarted."
-        return (done + "\n\nNote: this updates the background service only. "
-                "For a newer Manager (this window), re-run the installer.")
+        done = []
+        if info["service_update_available"]:
+            _update_service(info, tmp, say, on_progress)
+            done.append("Service updated%s and restarted." % (
+                " to v%s" % info["remote_version"] if info["remote_version"] else ""))
+        if new_mgr:
+            say("Replacing Manager program...")
+            _replace_manager(new_mgr, info["manager_path"])
+            done.append("Manager updated to v%s - restart it to use the new version."
+                        % info["remote_version"])
+        return "\n".join(done), bool(new_mgr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _replace_manager(new_exe, target):
+    """Swap in a new DbSyncManager.exe even while it is running (rename the
+    running file aside, then copy the new one in its place)."""
+    old = target + OLD_SUFFIX
+    if os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            # Still running from an earlier self-update: park it elsewhere.
+            old = "%s.%d%s" % (target, int(time.time()), OLD_SUFFIX)
+    moved = False
+    if os.path.exists(target):
+        _retry(lambda: os.rename(target, old), "move the old Manager aside")
+        moved = True
+    try:
+        _retry(lambda: shutil.copy2(new_exe, target), "copy the new Manager in")
+    except UpdateError:
+        if moved:
+            if os.path.exists(target):
+                os.remove(target)
+            os.rename(old, target)  # roll back
+        raise
+    if moved:
+        try:
+            os.remove(old)  # works if the Manager wasn't running from here
+        except OSError:
+            pass  # deleted by cleanup_old_manager() on the next start
+
+
+def _update_service(info, tmp, say, on_progress):
+    from app.core import service_ctl
+
+    service_dir = info["service_dir"]
+    install_dir = os.path.dirname(service_dir)
+    zip_path = os.path.join(tmp, SERVICE_ZIP)
+    say("Downloading latest service build...")
+    _download(SERVICE_ZIP, zip_path, on_progress=on_progress)
+    actual = sha256_file(zip_path)
+    if actual != info["remote"]:
+        raise UpdateError("Downloaded file is incomplete or changed during download "
+                          "(hash mismatch) - try again in a minute.")
+
+    say("Extracting...")
+    staging = os.path.join(install_dir, SERVICE_FOLDER + ".new")
+    if os.path.exists(staging):
+        shutil.rmtree(staging, ignore_errors=True)
+    extract_root = os.path.join(tmp, "x")
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(extract_root)
+    new_dir = os.path.join(extract_root, SERVICE_FOLDER)
+    if not os.path.exists(os.path.join(new_dir, "DbSyncService.exe")):
+        raise UpdateError("Update package is missing DbSyncService.exe.")
+    shutil.copytree(new_dir, staging)
+    with open(os.path.join(staging, HASH_MARKER), "w", encoding="ascii") as f:
+        f.write(info["remote"])
+
+    say("Stopping service...")
+    was_running = _stop_service()
+
+    backup = service_dir + ".old"
+    if os.path.exists(backup):
+        shutil.rmtree(backup, ignore_errors=True)
+    say("Replacing program files...")
+    _retry(lambda: os.rename(service_dir, backup), "move the old service folder aside")
+    try:
+        _retry(lambda: os.rename(staging, service_dir), "move the new service folder in")
+    except UpdateError:
+        os.rename(backup, service_dir)  # roll back
+        raise
+
+    # "Auto Start on Windows" setting (default ON = Automatic). Also
+    # repairs installs left Disabled.
+    ok, msg = service_ctl.apply_saved_start_type()
+    if not ok:
+        log.warning("Update: could not set the service start type: %s", msg)
+
+    say("Starting service...")
+    try:
+        _start_service()
+    except Exception as e:  # noqa: BLE001
+        if was_running:
+            raise UpdateError("Files were updated but the service failed to start: %s" % e)
+    shutil.rmtree(backup, ignore_errors=True)

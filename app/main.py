@@ -19,6 +19,8 @@ def _start_main_window():
 def run():
     setup_logging(component="manager")
     log = get_logger("manager")
+    from app.core import updater
+    updater.cleanup_old_manager()  # leftover DbSyncManager.exe.old from a self-update
     ok, info = license_manager.verify_license()
     if ok:
         log.info("License valid (customer=%s)", info.get("customer", ""))

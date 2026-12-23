@@ -42,9 +42,9 @@ DB Sync Manager → **Build & Install** → **Auto Start on Windows** (ticked by
 
 ## Updating later
 
-In DB Sync Manager → **Build & Install** → **Check for Update** shows the installed and the latest version. **Install Update** updates the background service in place when a higher version is available.
+In DB Sync Manager → **Build & Install** → **Check for Update** shows the installed and the latest version. **Install Update** updates the background service and the Manager when a higher version is available, then offers to restart the Manager.
 
-To get a newer **Manager** window as well, run the install command above again.
+Managers older than **v2.0.1** can only update the service. Run the install command above once to get a current Manager. After that, **Install Update** keeps both up to date.
 
 ## Files
 
