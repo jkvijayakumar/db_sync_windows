@@ -11,7 +11,7 @@ always agree.
 """
 import re
 
-__version__ = "2.0.3"
+__version__ = "2.0.4"
 
 _SEMVER = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)\s*$")
 
