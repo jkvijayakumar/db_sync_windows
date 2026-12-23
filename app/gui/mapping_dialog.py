@@ -278,6 +278,49 @@ class ConditionRuleDialog(tk.Toplevel):
         self.destroy()
 
 
+def check_key_columns(mapping, pk_column, dedupe_columns):
+    """Validates the primary key / natural-key column names typed in the
+    Target Assignment dialog. They must be TARGET column names that are
+    mapped: the duplicate check reads their values from the mapped row and
+    queries the target table by them (sync_engine.write_row ->
+    adapter.upsert_row). Returns (errors, dedupe_columns_without_repeats)."""
+    targets = [m["target_column"] for m in mapping]
+    by_lower = {t.lower(): t for t in targets}
+    source_to_target = {}
+    for m in mapping:
+        if m.get("source_column"):
+            source_to_target.setdefault(m["source_column"].lower(), []).append(m["target_column"])
+
+    def problem(name, what):
+        if name in targets:
+            return None
+        if name.lower() in by_lower:
+            return "%s '%s': the target column is spelled '%s' (names are case-sensitive)." % (
+                what, name, by_lower[name.lower()])
+        mapped_to = source_to_target.get(name.lower())
+        if mapped_to:
+            return "%s '%s' is a SOURCE column. Use the target column it is mapped to: '%s'." % (
+                what, name, "' or '".join(mapped_to))
+        return "%s '%s' is not one of the mapped target columns." % (what, name)
+
+    errors = []
+    if pk_column:
+        err = problem(pk_column, "Primary key column")
+        if err:
+            errors.append(err)
+    unique = []
+    for name in dedupe_columns:
+        if name not in unique:
+            unique.append(name)
+    for name in unique:
+        err = problem(name, "Natural-key column")
+        if err:
+            errors.append(err)
+    if errors:
+        errors.append("Mapped target columns: %s" % ", ".join(targets))
+    return errors, unique
+
+
 class TargetAssignmentDialog(tk.Toplevel):
     """Add/edit one target assignment within a job: which target profile,
     which table, the field mapping, and the pk/dedupe strategy."""
@@ -440,6 +483,22 @@ class TargetAssignmentDialog(tk.Toplevel):
             messagebox.showerror("No fields mapped", "Map at least one field.", parent=self)
             return
         dedupe = [c.strip() for c in self.var_dedupe.get().split(",") if c.strip()]
+        pk = self.var_pk.get().strip()
+        errors, dedupe = check_key_columns(mapping, pk, dedupe)
+        if errors:
+            messagebox.showerror(
+                "Check the key columns",
+                "Primary key and natural-key columns must be TARGET column names that are mapped "
+                "above.\n\n" + "\n\n".join(errors), parent=self)
+            return
+        if not pk and not dedupe and not messagebox.askyesno(
+            "No duplicate key set",
+            "Neither a primary key column nor natural-key columns are set, so a row counts as a "
+            "duplicate only if EVERY mapped column matches. A row whose values changed, or that "
+            "has an empty value, would be inserted again.\n\nSave anyway?",
+            icon="warning", parent=self,
+        ):
+            return
         self.result = {
             "target_id": t["id"],
             "table": table,
