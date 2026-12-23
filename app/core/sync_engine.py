@@ -224,6 +224,11 @@ def run_job_once(job):
     return summary
 
 
+def _targets_signature(job):
+    return [(t.get("target_id"), t.get("table"), bool(t.get("create_if_missing")))
+            for t in job.get("targets", [])]
+
+
 class JobRunner:
     """Runs one job on its own interval in a background thread."""
 
@@ -240,8 +245,11 @@ class JobRunner:
 
     def stop(self, timeout=5):
         self._stop.set()
-        if self._thread:
+        if self._thread and timeout:
             self._thread.join(timeout=timeout)
+
+    def is_alive(self):
+        return bool(self._thread and self._thread.is_alive())
 
     def _loop(self):
         job = config_manager.get_job(self.job_id)
@@ -254,10 +262,24 @@ class JobRunner:
         except Exception as e:  # noqa: BLE001
             log.error("Job '%s' prepare failed: %s", job["name"], e)
 
+        prepared_targets = _targets_signature(job)
         while not self._stop.is_set():
-            job = config_manager.get_job(self.job_id) or job
-            if not job.get("enabled", True):
+            fresh = config_manager.get_job(self.job_id)
+            if fresh is None:
+                log.info("Job '%s' was deleted", job["name"])
                 break
+            job = fresh
+            if not job.get("enabled", True):
+                log.info("Job '%s' was disabled", job["name"])
+                break
+            if _targets_signature(job) != prepared_targets:
+                # A target was added/changed in the Manager: create any new
+                # target table now, as on start.
+                prepared_targets = _targets_signature(job)
+                try:
+                    prepare_job(job)
+                except Exception as e:  # noqa: BLE001
+                    log.error("Job '%s' prepare failed: %s", job["name"], e)
             try:
                 run_job_once(job)
             except Exception as e:  # noqa: BLE001
@@ -294,10 +316,29 @@ class SyncManager:
         self._runners[job_id] = runner
         runner.start()
 
-    def stop_job(self, job_id):
+    def stop_job(self, job_id, timeout=5):
         runner = self._runners.pop(job_id, None)
         if runner:
-            runner.stop()
+            runner.stop(timeout=timeout)
+
+    def reconcile(self):
+        """Brings the running jobs in line with config/jobs.json: starts jobs
+        that were added or enabled in the Manager, and forgets jobs that were
+        deleted or disabled (their runner stops by itself after the current
+        cycle). Called by the service every few seconds, so changes take
+        effect without restarting the service."""
+        jobs = config_manager.list_jobs()
+        wanted = {j["id"]: j for j in jobs if j.get("enabled", True)}
+        for job_id in list(self._runners):
+            runner = self._runners[job_id]
+            if job_id not in wanted:
+                self.stop_job(job_id, timeout=0)  # don't block the service loop
+            elif not runner.is_alive():
+                self._runners.pop(job_id, None)  # ended (e.g. disabled, then re-enabled) -> restart below
+        for job_id, job in wanted.items():
+            if job_id not in self._runners:
+                log.info("Job '%s' added or enabled - starting it", job.get("name", job_id))
+                self.start_job(job_id)
 
     def stop_all(self):
         for job_id in list(self._runners.keys()):

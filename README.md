@@ -150,6 +150,7 @@ In the Manager, **Build & Install → Check for Update / Install Update** works 
 
 ## Live sync checkpoint and duplicates
 
+- The service re-reads `config\jobs.json` every 5 seconds: jobs added, enabled, disabled or deleted in the Manager take effect without restarting the service. Edits to an existing job apply from its next cycle; a new target table is created when the target is added.
 - Each job's checkpoint is the highest watermark value synced (`state.last_value` in `config\jobs.json`). Each cycle fetches only rows above it.
 - Rows are written and committed in chunks of 2,000 (`commit_every` per job in `jobs.json` overrides it), and the checkpoint is saved after each chunk is committed to **all** targets. A long first pass (e.g. after a fresh install with no checkpoint) resumes where it stopped after a restart.
 - A chunk never ends inside a run of equal watermark values, so a restart can't skip rows that share the boundary value.

@@ -78,6 +78,12 @@ class DbSyncWindowsService(win32serviceutil.ServiceFramework):
             rc = win32event.WaitForSingleObject(self.stop_event, 5000)
             if rc == win32event.WAIT_OBJECT_0:
                 break
+            # Pick up jobs added / enabled / disabled / deleted in the Manager
+            # without needing a service restart.
+            try:
+                self.manager.reconcile()
+            except Exception as e:  # noqa: BLE001
+                log.error("Could not refresh the job list: %s", e)
             ticks_since_license_check += 1
             if ticks_since_license_check >= LICENSE_RECHECK_TICKS:
                 ticks_since_license_check = 0
