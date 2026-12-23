@@ -1,0 +1,16 @@
+# Build output (PyInstaller)
+build/
+dist/
+# Nested git checkout of the PUBLIC release repo (own .git + remote)
+release/
+# Generated packages / stray archives
+CustomerDeployment/
+UpdatePackage/
+*.zip
+# Local environment, runtime data, secrets
+venv/
+__pycache__/
+*.pyc
+config/
+logs/
+licensing/private_key.pem

@@ -1,0 +1,6 @@
+psycopg2-binary
+mysql-connector-python
+pyodbc
+pywin32
+pyinstaller
+cryptography
