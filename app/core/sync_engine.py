@@ -96,8 +96,40 @@ def write_row(adapter, conn, target, row):
     return "inserted" if inserted else "skipped"
 
 
+# Rows are written and committed in chunks of this size, and the checkpoint
+# is saved after each chunk, so a long first pass (e.g. after a fresh
+# install with no checkpoint) resumes where it stopped instead of starting
+# over. A job can override it with "commit_every" in jobs.json.
+COMMIT_EVERY = 2000
+
+
+def chunk_rows(rows, watermark_col, size):
+    """Splits rows (already ordered by watermark_col) into chunks of about
+    `size`. A chunk never ends inside a run of equal watermark values:
+    the checkpoint saved after a chunk is "everything <= this value is
+    done", and the next fetch asks for "> value", so splitting such a run
+    would skip the rest of it after a restart."""
+    size = max(1, int(size or COMMIT_EVERY))
+    i, n = 0, len(rows)
+    while i < n:
+        j = min(i + size, n)
+        if watermark_col:
+            last = rows[j - 1].get(watermark_col)
+            while j < n and last is not None and rows[j].get(watermark_col) == last:
+                j += 1
+        yield rows[i:j]
+        i = j
+
+
 def run_job_once(job):
-    """Runs exactly one sync cycle for a job. Returns a summary dict."""
+    """Runs exactly one sync cycle for a job. Returns a summary dict.
+
+    Every target is written chunk by chunk (chunk_rows); after a chunk is
+    committed to ALL targets the checkpoint advances to that chunk's highest
+    watermark value. If a target can't be reached or a commit fails, the
+    cycle stops and the checkpoint stays at the last fully committed chunk,
+    so no target ever misses rows. (Single row failures are logged and
+    skipped, as before - the Resync tab can re-send a date range.)"""
     src_adapter, src_info = _adapter_and_info(job["source_id"], config_manager.source_with_password)
 
     watermark_col = job.get("watermark_column") or None
@@ -124,51 +156,70 @@ def run_job_once(job):
         log.info("Job '%s': no new rows", job["name"])
         return summary
 
-    for target in job["targets"]:
-        t_result = {"inserted": 0, "skipped": 0, "errors": 0}
-        try:
-            adapter, info = _adapter_and_info(target["target_id"], config_manager.target_with_password)
-        except JobError as e:
-            summary["errors"].append(str(e))
-            continue
+    # Connect every target up front: if one is unreachable, write nothing
+    # and keep the checkpoint, rather than advancing past rows it never got.
+    conns = []
+    try:
+        for target in job["targets"]:
+            try:
+                adapter, info = _adapter_and_info(target["target_id"], config_manager.target_with_password)
+                conn = adapter.connect(info, database=info.get("database"))
+            except Exception as e:  # noqa: BLE001
+                msg = "target '%s' connect failed: %s" % (target["table"], e)
+                summary["errors"].append(msg)
+                log.error("Job '%s': %s - nothing written this cycle, will retry", job["name"], msg)
+                return summary
+            conns.append((target, adapter, conn))
+            summary["targets"][target["table"]] = {"inserted": 0, "skipped": 0, "errors": 0}
 
-        try:
-            conn = adapter.connect(info, database=info.get("database"))
-        except Exception as e:  # noqa: BLE001
-            msg = "target '%s' connect failed: %s" % (target["table"], e)
-            summary["errors"].append(msg)
-            log.error("Job '%s': %s", job["name"], msg)
-            continue
+        first_errors = {}
+        done = 0
+        chunk_size = job.get("commit_every") or COMMIT_EVERY
+        for chunk in chunk_rows(rows, watermark_col, chunk_size):
+            try:
+                for target, adapter, conn in conns:
+                    t_result = summary["targets"][target["table"]]
+                    for row in chunk:
+                        try:
+                            t_result[write_row(adapter, conn, target, row)] += 1
+                        except Exception as e:  # noqa: BLE001
+                            t_result["errors"] += 1
+                            msg = "row write into '%s' failed: %s" % (target["table"], e)
+                            summary["errors"].append(msg)
+                            first_errors.setdefault(target["table"], msg)
+                    conn.commit()
+            except Exception as e:  # noqa: BLE001
+                msg = "commit failed after %d of %d row(s): %s" % (done, len(rows), e)
+                summary["errors"].append(msg)
+                log.error("Job '%s': %s - checkpoint kept at the last saved chunk, will retry",
+                          job["name"], msg)
+                break
+            done += len(chunk)
+            if watermark_col:
+                values = [r[watermark_col] for r in chunk if r.get(watermark_col) is not None]
+                if values:
+                    state["last_value"] = max(values)
+                    config_manager.update_job_state(job["id"], state)
+            if len(rows) > chunk_size:
+                log.info("Job '%s': %d / %d row(s) done%s", job["name"], done, len(rows),
+                         " (checkpoint saved)" if watermark_col else "")
+    finally:
+        for _, _, conn in conns:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
-        first_error = None
-        try:
-            for row in rows:
-                try:
-                    t_result[write_row(adapter, conn, target, row)] += 1
-                except Exception as e:  # noqa: BLE001
-                    t_result["errors"] += 1
-                    msg = "row write into '%s' failed: %s" % (target["table"], e)
-                    summary["errors"].append(msg)
-                    first_error = first_error or msg
-            conn.commit()
-        finally:
-            conn.close()
-
-        summary["targets"][target["table"]] = t_result
+    for table, t_result in summary["targets"].items():
         log.info(
             "Job '%s' -> target '%s': inserted=%d skipped=%d errors=%d",
-            job["name"], target["table"], t_result["inserted"], t_result["skipped"], t_result["errors"],
+            job["name"], table, t_result["inserted"], t_result["skipped"], t_result["errors"],
         )
-        if first_error:
+        if table in first_errors:
             # Log the actual reason (first one per cycle) so the Failed Log
             # tab shows WHY rows failed, not just a count.
-            log.error("Job '%s': %d row(s) failed, first error: %s", job["name"], t_result["errors"], first_error)
-
-    if watermark_col:
-        values = [r[watermark_col] for r in rows if r.get(watermark_col) is not None]
-        if values:
-            state["last_value"] = max(values)
-            config_manager.update_job_state(job["id"], state)
+            log.error("Job '%s': %d row(s) failed, first error: %s", job["name"], t_result["errors"],
+                      first_errors[table])
 
     return summary
 

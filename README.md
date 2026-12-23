@@ -148,6 +148,13 @@ In the Manager, **Build & Install → Check for Update / Install Update** works 
 - It swaps in the new service build: download, verify SHA256, stop, rename with retries, apply the Auto Start setting, start.
 - It also replaces `DbSyncManager.exe` when the installed Manager's file version is lower. A running EXE can be renamed but not overwritten, so the old one becomes `DbSyncManager.exe.old` (deleted on the next start) and the user is offered a restart. Managers from before v2.0.1 don't have this: update them once with the installer.
 
+## Live sync checkpoint and duplicates
+
+- Each job's checkpoint is the highest watermark value synced (`state.last_value` in `config\jobs.json`). Each cycle fetches only rows above it.
+- Rows are written and committed in chunks of 2,000 (`commit_every` per job in `jobs.json` overrides it), and the checkpoint is saved after each chunk is committed to **all** targets. A long first pass (e.g. after a fresh install with no checkpoint) resumes where it stopped after a restart.
+- A chunk never ends inside a run of equal watermark values, so a restart can't skip rows that share the boundary value.
+- If a target can't be reached or a commit fails, the cycle stops and the checkpoint stays put, so no target misses rows. Rows already written are recognised next time by the primary-key upsert or the natural-key check.
+
 ## Resync, Failed Log, config export/import
 
 - **Resync tab:** pick job + target + source date column + range (max 31 days).
