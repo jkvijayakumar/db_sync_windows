@@ -79,7 +79,7 @@ then hand over just the compiled programs:
    (Source/Target tabs) - do NOT copy a `config\jobs.json` that already has
    passwords in it from your machine. See the security note below for why.
 5. Use **Build & Install** -> *Restart as Administrator* -> *Install Service*
-   -> *Start*. Done - it now runs automatically on every Windows boot.
+   -> *Start*. Done - with **Auto Start on Windows** ticked (the default) it now runs automatically on every Windows boot.
 
 ## Updating an already-deployed customer (bug fixes / changes)
 
@@ -109,8 +109,21 @@ reconfigure or re-activate.
 
 Every `run_manager.bat` / `build_update_package.bat` run ends by publishing the build to the **public** repo
 [jkvijayakumar/db_sync_build_windows](https://github.com/jkvijayakumar/db_sync_build_windows) (source code lives in [jkvijayakumar/db_sync_windows](https://github.com/jkvijayakumar/db_sync_windows)), `develop` branch
-(`publish_release.py`). That repo holds only `README.md`, `install.ps1`, `DbSyncService.zip`,
-`DbSyncManager.exe` and their `.sha256` files. There is no source, and no tags or version numbers: `develop`'s current commit is always the latest build.
+(`publish_release.py`). That repo holds only `README.md`, `install.ps1`, `VERSION`, `DbSyncService.zip`,
+`DbSyncManager.exe` and their `.sha256` files. There is no source. `develop`'s current commit is always the latest release.
+
+### Version numbers (MAJOR.MINOR.PATCH)
+
+`app/version.py` is the only place the version is kept. Each build asks which part to increase (or pass it: `run_manager.bat --bump patch`):
+
+| Choice | When | Example |
+|---|---|---|
+| `patch` | bug fixes only | 1.4.2 → 1.4.3 |
+| `minor` | new, backwards-compatible feature | 1.4.2 → 1.5.0 |
+| `major` | breaking change (config format, manual upgrade steps) | 1.4.2 → 2.0.0 |
+| `none` | rebuild the same version; cannot be published again | 1.4.2 |
+
+The new number goes into the Manager title bar and About tab, the service log, each EXE's Windows file properties, `DbSyncService\VERSION`, the release repo's `VERSION` file, a `vX.Y.Z` tag and (if `gh` is installed) a GitHub Release with the binaries attached. A version is published only once: if `vX.Y.Z` already exists the publish step stops and asks for a bump. If the build fails, the version is put back. Commit the changed `app/version.py` in the source repo after a release (and tag it `vX.Y.Z` too if you like). `--no-publish` builds without publishing.
 
 - `release/` in this project is a **nested git checkout** of that repo, with its own `.git` and remote. It is listed in `.gitignore` and never enters a source repo.
 - The sources for its README and installer are in `distribution/`.
@@ -128,11 +141,12 @@ A downloaded `install.ps1` **file** is blocked by the default execution policy. 
 
 - **Existing installs:** the installer finds them via the registered service and keeps `config\` and `logs\` as they are.
 - **New installs:** go to `C:\Program Files\DbSync`, with Users given modify rights on `config\` and `logs\`.
-- **Every run** sets the service to **Automatic** start, so it comes back after a reboot.
+- **Every run** applies **Auto Start on Windows** from `config\settings.json` (default ON = Automatic, OFF = Manual). New installs are Automatic.
 
 In the Manager, **Build & Install → Check for Update / Install Update** works like this:
-- It compares the published `DbSyncService.sha256` with `DbSyncService\.release_sha256`.
-- If they differ, it swaps in the new service build: stop, then rename with retries, then start.
+- It compares the published `VERSION` with `DbSyncService\VERSION` and offers the update only when the published version is higher. (For an old release with no `VERSION` file it falls back to comparing `DbSyncService.sha256` with `DbSyncService\.release_sha256`.)
+- It swaps in the new service build: download, verify SHA256, stop, rename with retries, apply the Auto Start setting, start.
+- It also tells you when a newer Manager version exists.
 - The Manager .exe can't replace itself while running. Re-run the installer for a new Manager.
 
 ## Resync, Failed Log, config export/import

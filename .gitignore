@@ -14,3 +14,4 @@ __pycache__/
 config/
 logs/
 licensing/private_key.pem
+licenses_issued/

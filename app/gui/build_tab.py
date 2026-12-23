@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from app.core import config_transfer, service_ctl, updater
+from app.core import config_transfer, service_ctl, settings, updater
 
 STATUS_LABELS = {
     "running": ("Running", "#1a5"),
@@ -74,8 +74,19 @@ class BuildTab(ttk.Frame):
         step2_title = "Step 2 - Install as a Windows Service" if not is_frozen else "Install as a Windows Service"
         step2 = ttk.LabelFrame(self, text=step2_title, padding=8)
         step2.pack(fill="x", pady=6)
-        ttk.Label(step2, text="Registers the service so it starts automatically with Windows and keeps "
-                               "running in the background.", wraplength=700, justify="left").pack(anchor="w")
+        ttk.Label(step2, text="Registers the service so it keeps running in the background, and (with "
+                               "Auto Start on Windows ticked) starts automatically with Windows.",
+                  wraplength=700, justify="left").pack(anchor="w")
+
+        auto_row = ttk.Frame(step2)
+        auto_row.pack(fill="x", pady=(6, 0))
+        self.auto_start_var = tk.BooleanVar(value=settings.auto_start_enabled())
+        ttk.Checkbutton(
+            auto_row, text="Auto Start on Windows", variable=self.auto_start_var,
+            command=self._toggle_auto_start,
+        ).pack(side="left")
+        ttk.Label(auto_row, text="(unticked: the service only runs when you click Start)",
+                  foreground="#555").pack(side="left", padx=(6, 0))
 
         status_row = ttk.Frame(step2)
         status_row.pack(fill="x", pady=(6, 4))
@@ -155,6 +166,16 @@ class BuildTab(ttk.Frame):
         text, color = STATUS_LABELS.get(status, ("Unknown", "#888"))
         self.status_label.configure(text=text, foreground=color)
 
+        # Reflect the real start type of an installed service (it may have
+        # been changed in services.msc) and keep the saved setting in step,
+        # so installers/updates re-apply what the user actually has.
+        start_type = service_ctl.get_start_type() if status != "not_installed" else None
+        if start_type in ("auto", "manual"):
+            actual = start_type == "auto"
+            self.auto_start_var.set(actual)
+            if settings.auto_start_enabled() != actual:
+                settings.set("auto_start", actual)
+
         # Install doubles as "Reinstall" whenever a registration already
         # exists (self-healing against a stale path after a rebuild - see
         # service_ctl.install_service) - it's only blocked while running,
@@ -178,6 +199,25 @@ class BuildTab(ttk.Frame):
         self.stop_btn.configure(state=states["stop"])
         self.restart_btn.configure(state=states["restart"])
         self.uninstall_btn.configure(state=states["uninstall"])
+
+    def _toggle_auto_start(self):
+        enabled = bool(self.auto_start_var.get())
+        status = service_ctl.query_status()
+        if status == "not_installed":
+            settings.set("auto_start", enabled)
+            self._log("Auto Start on Windows %s - applied when the service is installed."
+                      % ("ON" if enabled else "OFF"))
+            return
+        if not self._require_admin():
+            self.auto_start_var.set(not enabled)  # nothing changed
+            return
+        ok, msg = service_ctl.set_auto_start(enabled)
+        if ok:
+            settings.set("auto_start", enabled)
+            self._log("OK: Auto Start on Windows %s. %s" % ("ON" if enabled else "OFF", msg))
+        else:
+            self.auto_start_var.set(not enabled)
+            self._log("FAILED: could not change the start type: %s" % msg)
 
     def _refresh_admin_label(self):
         if service_ctl.is_admin():
@@ -296,12 +336,17 @@ class BuildTab(ttk.Frame):
         def work():
             try:
                 info = updater.check()
+                installed = "v" + info["local_version"] if info["local_version"] else "unknown (older build)"
+                latest = "v" + info["remote_version"] if info["remote_version"] else "unversioned build"
+                msg = "Installed service: %s   Latest release: %s   This Manager: v%s\n" % (
+                    installed, latest, info["manager_version"])
                 if info["update_available"]:
-                    msg = "Update available. Click 'Install Update' to apply it."
-                    if not info["local"]:
-                        msg += " (installed build has no recorded hash - treating it as outdated)"
+                    msg += "Service update available. Click 'Install Update' to apply it."
                 else:
-                    msg = "Service is up to date."
+                    msg += "Service is up to date."
+                if info["manager_update_available"]:
+                    msg += ("\nA newer Manager (%s) is available - re-run the installer to get it."
+                            % latest)
             except Exception as e:  # noqa: BLE001
                 msg = "Could not check for update: %s" % e
             self.after(0, lambda: self._log(msg))

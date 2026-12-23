@@ -26,7 +26,7 @@ LOG_FILE = os.path.join(LOG_DIR, "db_sync.log")
 BUILD_LOG_FILE = os.path.join(LOG_DIR, "build.log")
 
 APP_NAME = "DB Sync Manager"
-APP_VERSION = "1.0.0"
+from app.version import __version__ as APP_VERSION  # noqa: E402  (MAJOR.MINOR.PATCH)
 SERVICE_NAME = "DbSyncService"
 SERVICE_DISPLAY_NAME = "DB Sync Service"
 SERVICE_DESCRIPTION = (
@@ -55,8 +55,9 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # Public distribution repo (see publish_release.py / distribution/install.ps1).
-# The `develop` branch's current commit is always "latest" - no version
-# numbers; updates are detected by comparing SHA256 hashes.
+# The `develop` branch's current commit is always the latest release; its
+# VERSION file holds that release's MAJOR.MINOR.PATCH number and every
+# release is also tagged vMAJOR.MINOR.PATCH.
 RELEASE_REPO = "jkvijayakumar/db_sync_build_windows"
 RELEASE_BRANCH = "develop"
 RELEASE_RAW_BASE = "https://raw.githubusercontent.com/%s/%s/" % (RELEASE_REPO, RELEASE_BRANCH)

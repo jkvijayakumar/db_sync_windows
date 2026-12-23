@@ -8,11 +8,16 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 #
 # - New machine: installs to C:\Program Files\DbSync, registers the
-#   DbSyncService Windows Service with Automatic start, launches the Manager.
+#   DbSyncService Windows Service with Automatic start ("Auto Start on
+#   Windows" ON), launches the Manager.
 # - Existing install (any folder): finds it via the registered service,
 #   stops the service, replaces ONLY the program files, keeps config\
-#   (jobs, connections, license) and logs\ untouched, ensures Automatic
-#   start, starts the service again.
+#   (jobs, connections, license, settings) and logs\ untouched, applies the
+#   "Auto Start on Windows" setting (config\settings.json, default ON:
+#   Automatic, OFF: Manual), starts the service again.
+#
+# Every release has a MAJOR.MINOR.PATCH version (VERSION file in the
+# release repo, DbSyncService\VERSION in an install).
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar on PS 5.1
@@ -90,10 +95,24 @@ try {
         Write-Host "New installation to: $installDir"
     }
     $serviceDir = Join-Path $installDir 'DbSyncService'
+    $oldVersion = $null
+    if ($existing) {
+        $vf = Join-Path $serviceDir 'VERSION'
+        if (Test-Path $vf) { $oldVersion = (Get-Content $vf -TotalCount 1).Trim() }
+    }
 
     # ------------------------------------------------------- download --
     $tmp = Join-Path $env:TEMP ("dbsync_install_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
+    $newVersion = $null
+    try {
+        Get-Remote 'VERSION' (Join-Path $tmp 'VERSION')
+        $newVersion = (Get-Content (Join-Path $tmp 'VERSION') -TotalCount 1).Trim()
+    } catch { }   # releases from before version numbers have no VERSION file
+    if ($newVersion) { Write-Host "Latest release: v$newVersion" }
+    if ($existing) {
+        if ($oldVersion) { Write-Host "Installed:      v$oldVersion" } else { Write-Host "Installed:      unknown (older build)" }
+    }
     Write-Host "Downloading latest build..."
     Get-Remote 'DbSyncService.sha256' (Join-Path $tmp 'svc.sha256')
     Get-Remote 'DbSyncService.zip'    (Join-Path $tmp 'DbSyncService.zip')
@@ -175,9 +194,23 @@ try {
             throw "Service registration failed."
         }
     }
-    # Belt and braces (also fixes older installs): always Automatic, so the
-    # service comes back after every reboot.
-    Set-Service -Name $ServiceName -StartupType Automatic
+    # "Auto Start on Windows" (Manager -> Build & Install; default ON).
+    # Also repairs older installs left Disabled.
+    $autoStart = $true
+    $settingsFile = Join-Path $installDir 'config\settings.json'
+    if (Test-Path $settingsFile) {
+        try {
+            $s = Get-Content $settingsFile -Raw | ConvertFrom-Json
+            if ($s.PSObject.Properties.Name -contains 'auto_start') { $autoStart = [bool]$s.auto_start }
+        } catch { }
+    }
+    if ($autoStart) {
+        Set-Service -Name $ServiceName -StartupType Automatic
+        Write-Host "Auto Start on Windows: ON"
+    } else {
+        Set-Service -Name $ServiceName -StartupType Manual
+        Write-Host "Auto Start on Windows: OFF (start the service from DB Sync Manager)"
+    }
     & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 
     # ------------------------------------------------- start service --
@@ -205,7 +238,11 @@ try {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host ""
-    Write-Host "Done. Installed at $installDir" -ForegroundColor Green
+    if ($newVersion) {
+        Write-Host "Done. DB Sync v$newVersion installed at $installDir" -ForegroundColor Green
+    } else {
+        Write-Host "Done. Installed at $installDir" -ForegroundColor Green
+    }
     # Launch the Manager un-elevated (via explorer) as the normal user.
     Start-Process explorer.exe -ArgumentList "`"$(Join-Path $installDir 'DbSyncManager.exe')`""
     Pause-Exit 0

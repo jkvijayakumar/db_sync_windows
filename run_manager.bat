@@ -37,7 +37,7 @@ if not exist venv\.deps_installed (
     echo done > venv\.deps_installed
 )
 
-venv\Scripts\python.exe build_customer_package.py
+venv\Scripts\python.exe build_customer_package.py %*
 if errorlevel 1 (
     echo.
     echo Build failed - see errors above.

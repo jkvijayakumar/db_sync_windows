@@ -16,7 +16,7 @@ import win32event
 import win32service
 import win32serviceutil
 
-from app.constants import SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME
+from app.constants import APP_VERSION, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME
 from app.core import license_manager
 from app.core.logger import setup_logging, get_logger
 from app.core.resync import ResyncWorker
@@ -56,7 +56,7 @@ class DbSyncWindowsService(win32serviceutil.ServiceFramework):
             (self._svc_name_, ""),
         )
         log.info("=" * 60)
-        log.info("%s starting", SERVICE_DISPLAY_NAME)
+        log.info("%s v%s starting", SERVICE_DISPLAY_NAME, APP_VERSION)
 
         ok, info = license_manager.verify_license()
         if not ok:

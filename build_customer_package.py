@@ -6,8 +6,7 @@ tab, just without opening the GUI.
 """
 import sys
 
-import publish_release
-from app.core import service_ctl
+import release_version
 
 
 def _stream(prefix):
@@ -18,9 +17,28 @@ def _stream(prefix):
 
 
 def main():
+    args = release_version.parse_args(__doc__)
     print("=" * 70)
     print("DB Sync - building customer deployment package")
     print("=" * 70)
+
+    old, new = release_version.choose_and_apply(args.bump)
+    print("\nVersion: %s%s" % (new, "" if new == old else "  (was %s)" % old))
+    try:
+        rc = _build(args, new)
+    except BaseException:
+        release_version.restore(old)
+        raise
+    if rc != 0 and new != old:
+        release_version.restore(old)
+        print("Build failed - version put back to %s." % old)
+    return rc
+
+
+def _build(args, version):
+    # Imported only now, after the version bump, so APP_VERSION is the new one.
+    import publish_release
+    from app.core import service_ctl
 
     print("\n[1/4] Building DbSyncService.exe ...")
     ok, msg = service_ctl.build_service_exe(on_output=_stream("service"))
@@ -45,7 +63,10 @@ def main():
     # Last step, every build: publish to the public release repo (nested
     # git checkout in release/). A failed push doesn't undo the package
     # built above - it's reported so it can be pushed manually.
-    print("\n[4/4] Publishing to the online release (GitHub, develop branch) ...")
+    if args.no_publish:
+        print("\n[4/4] Publishing skipped (--no-publish).")
+        return 0
+    print("\n[4/4] Publishing v%s to the online release (GitHub, develop branch) ..." % version)
     ok, msg = publish_release.publish(on_output=_stream("publish"))
     print(msg)
     if not ok:
